@@ -21,3 +21,6 @@ kaggle>=1.5.0
 # Notebook support (optional, if running the builder script standalone)
 nbformat>=5.9.0
 notebook
+
+streamlit>=1.35.0
+anthropic>=0.25.0       # Optional: enables live AI email generation in View 2
