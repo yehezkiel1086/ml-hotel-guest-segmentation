@@ -1,26 +1,61 @@
 # Hotel Guest Segmentation Engine - Python Dependencies
-# 
+#
 # Installation: pip install -r requirements.txt
-# 
-# Core Data Science Stack
+#
+# ---- Core Data Science Stack ----
 numpy>=1.24.0
 pandas>=2.0.0
 scikit-learn>=1.3.0
 
-# Visualization
+# ---- Deep Learning & GPU Acceleration (K-Means & PCA on NVIDIA GPU) ----
+torch>=2.1.0
+torchvision>=0.16.0
+torchaudio>=2.1.0
+
+# ---- Visualization ----
 matplotlib>=3.7.0
 seaborn>=0.12.0
 plotly>=5.14.0
 
-# Data I/O (for reading Kaggle's .xlsx files)
+# ---- Data I/O (for reading Kaggle's .xlsx file) ----
 openpyxl
 
-# Kaggle API (for dataset download)
+# ---- Kaggle API (for dataset download) ----
 kaggle>=1.5.0
 
-# Notebook support (optional, if running the builder script standalone)
+# ---- Notebook support (optional, only needed to run build_notebook.py) ----
 nbformat>=5.9.0
-notebook
 
-streamlit>=1.35.0
-anthropic>=0.25.0       # Optional: enables live AI email generation in View 2
+# ---- MLOps: model persistence (Phase 7) ----
+joblib>=1.3.0
+
+# ---- MLOps: Streamlit inference app (streamlit_app.py) ----
+streamlit>=1.38.0
+
+
+# ==========================================================================
+# GPU ACCELERATION: PyTorch with CUDA 12.1 (Required for GPU acceleration)
+# ==========================================================================
+# IMPORTANT: Replace the torch/torchvision/torchaudio lines above with the
+# GPU-enabled versions using the CUDA 12.1 index:
+#
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+#
+# OR for CUDA 11.8:
+#
+# pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+#
+# This will download GPU-accelerated PyTorch wheels matched to your CUDA toolkit.
+#
+# Requirements:
+#   - Linux or WSL2 on Windows (no native Windows/macOS support for CUDA)
+#   - NVIDIA GPU with compute capability 7.0+ (Volta or newer; 
+#     GTX 1650 = Turing, CC 7.5, so it qualifies)
+#   - NVIDIA driver matching your CUDA version (check: nvidia-smi)
+#   - CUDA 11.8 or CUDA 12.1 Toolkit installed
+#
+# WITHOUT the GPU-accelerated PyTorch wheels, the notebook automatically falls
+# back to CPU-only torch, and K-Means/PCA will run on CPU instead. Everything
+# still works end-to-end, just slower.
+#
+# Check your CUDA version: nvidia-smi

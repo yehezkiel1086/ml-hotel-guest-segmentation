@@ -18,6 +18,8 @@ import pickle
 import warnings
 from typing import Any
 
+import joblib
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -157,9 +159,12 @@ SYNTHETIC_NATIONALITIES: list[str] = [
     "United States",
 ]
 
-ARTIFACTS_PATH = "model_artifacts.pkl"
+ARTIFACTS_PATH = "hotel_guest_segmentation_model.pkl"
 TOP_N_NATIONALITIES = 15
 OPTIMAL_K = 4
+
+# Keys present only in the notebook's minimal joblib bundle (not the full sklearn artifacts dict)
+_NOTEBOOK_BUNDLE_KEYS = {"cluster_centers", "scaler_mean", "scaler_scale", "nationality_categories"}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -396,6 +401,156 @@ def assign_personas_from_profile(profile: pd.DataFrame) -> dict[int, dict]:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# NOTEBOOK BUNDLE ADAPTER
+# Converts the notebook's minimal NumPy-only joblib bundle into the full
+# artifacts dict the Streamlit views expect.  The notebook does NOT persist
+# df_clean / pca_viz_df / cluster_profile, so we regenerate those by scoring
+# fresh synthetic data with the saved cluster centroids.
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _inflate_notebook_bundle(bundle: dict[str, Any]) -> dict[str, Any]:
+    """
+    Expand a notebook-format minimal bundle into the full artifacts dict.
+
+    **When the bundle was produced by the updated Phase 7 notebook** (v1.1.0+)
+    it contains ``df_clean``, ``cluster_profile``, ``cluster_sizes``,
+    ``pca_viz_df``, and ``pca_explained`` — the real scored training data.
+    Those are used directly so the dashboard reflects the actual guest population.
+
+    **Legacy bundles** (v1.0.0, no ``df_clean``) fall back to regenerating
+    synthetic data at the same scale as the real training run, scored with the
+    saved cluster centroids.
+    """
+    from sklearn.decomposition import PCA as SklearnPCA
+
+    nat_cats           = list(bundle["nationality_categories"])
+    model_feature_cols = bundle["model_feature_cols"]
+    scaler_mean        = bundle["scaler_mean"]
+    scaler_scale       = bundle["scaler_scale"]
+    centers            = bundle["cluster_centers"]
+    persona_lookup     = bundle["persona_lookup"]
+    persona_details    = bundle["persona_details"]
+    nat_dummy_cols     = [c for c in model_feature_cols if c.startswith("Nat_")]
+
+    # ── Reconstruct persona_assignments (adds icon / color / email_persona) ──
+    archetype_by_name = {a["name"]: a for a in PERSONA_ARCHETYPES}
+    persona_assignments: dict[int, dict] = {}
+    for cid, pname in persona_lookup.items():
+        base = archetype_by_name.get(pname, {
+            "name": pname, "icon": "🔍", "color": "#64748B",
+            "email_persona": "a guest with a unique behavioural profile",
+        }).copy()
+        base["description"] = persona_details[cid]["description"]
+        base["campaign"]    = persona_details[cid]["campaign"]
+        persona_assignments[cid] = base
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # PATH A — Real training data embedded in bundle (notebook v1.1.0+)
+    # ══════════════════════════════════════════════════════════════════════════
+    if "df_clean" in bundle:
+        df              = bundle["df_clean"].copy()
+        cluster_profile = bundle["cluster_profile"]
+        cluster_sizes   = bundle["cluster_sizes"]
+        pca_viz_df      = bundle["pca_viz_df"].copy()
+        explained       = np.array(bundle["pca_explained"])
+
+        return {
+            "cluster_centers":    centers,
+            "scaler_mean":        scaler_mean,
+            "scaler_scale":       scaler_scale,
+            "kmeans":             None,
+            "scaler":             None,
+            "model_feature_cols": model_feature_cols,
+            "nat_dummy_cols":     nat_dummy_cols,
+            "top_nats":           nat_cats,
+            "df_clean":           df,
+            "cluster_profile":    cluster_profile,
+            "cluster_sizes":      cluster_sizes,
+            "persona_assignments": persona_assignments,
+            "persona_lookup":     persona_lookup,
+            "pca_viz_df":         pca_viz_df,
+            "pca_explained":      explained,
+            "metadata":           bundle.get("metadata", {}),
+            "_format":            "notebook",
+        }
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # PATH B — Legacy bundle (v1.0.0): regenerate synthetic data at true scale
+    # ══════════════════════════════════════════════════════════════════════════
+    n_guests = int(bundle.get("metadata", {}).get("n_training_guests", 2_000))
+    df = generate_synthetic_guest_data(n_guests=n_guests, random_state=42)
+
+    for col in CONTINUOUS_FEATURES:
+        df = df[df[col] >= 0]
+        if df[col].isna().any():
+            df[col] = df[col].fillna(df[col].median())
+    df = df.dropna(subset=["Nationality"]).reset_index(drop=True)
+
+    df["Nationality"] = df["Nationality"].where(
+        df["Nationality"].isin(nat_cats), other="Other"
+    )
+    df_encoded = pd.get_dummies(df, columns=["Nationality"], prefix="Nat")
+    for col in model_feature_cols:
+        if col not in df_encoded.columns:
+            df_encoded[col] = 0
+
+    X_array  = df_encoded[model_feature_cols].values.astype(float)
+    X_scaled = (X_array - scaler_mean) / scaler_scale
+
+    dists          = np.linalg.norm(X_scaled[:, None, :] - centers[None, :, :], axis=2)
+    cluster_labels = np.argmin(dists, axis=1)
+    df["Cluster"]  = cluster_labels
+    df["Persona"]  = df["Cluster"].map(persona_lookup)
+
+    cluster_profile = df.groupby("Cluster")[CONTINUOUS_FEATURES].mean().round(2)
+    cluster_sizes   = df.groupby("Cluster").size().rename("Guest_Count")
+
+    pca        = SklearnPCA(n_components=3, random_state=42)
+    pca_coords = pca.fit_transform(X_scaled)
+    pca_viz_df = pd.DataFrame(pca_coords, columns=["PC1", "PC2", "PC3"])
+    pca_viz_df["Cluster"]       = df["Cluster"].astype(str)
+    pca_viz_df["Persona"]       = df["Persona"]
+    pca_viz_df["Guest_ID"]      = df["Guest_ID"]
+    pca_viz_df["Age"]           = df["Age"]
+    pca_viz_df["Total_Revenue"] = df["Total_Revenue"]
+    explained = pca.explained_variance_ratio_
+
+    return {
+        "cluster_centers":    centers,
+        "scaler_mean":        scaler_mean,
+        "scaler_scale":       scaler_scale,
+        "kmeans":             None,
+        "scaler":             None,
+        "model_feature_cols": model_feature_cols,
+        "nat_dummy_cols":     nat_dummy_cols,
+        "top_nats":           nat_cats,
+        "df_clean":           df,
+        "cluster_profile":    cluster_profile,
+        "cluster_sizes":      cluster_sizes,
+        "persona_assignments": persona_assignments,
+        "persona_lookup":     persona_lookup,
+        "pca_viz_df":         pca_viz_df,
+        "pca_explained":      explained,
+        "metadata":           bundle.get("metadata", {}),
+        "_format":            "notebook",
+    }
+
+
+def _predict_cluster(X_scaled: np.ndarray, artifacts: dict[str, Any]) -> int:
+    """
+    Predict the cluster id for one pre-scaled feature vector.
+    Dispatches to the NumPy nearest-centroid path (notebook bundles) or
+    sklearn KMeans.predict() (sklearn/synthetic training path).
+    X_scaled must be 1-D for the NumPy path or 2-D (1, n_features) for sklearn.
+    """
+    if artifacts.get("_format") == "notebook":
+        centers   = artifacts["cluster_centers"]
+        distances = np.linalg.norm(centers - X_scaled.ravel(), axis=1)
+        return int(np.argmin(distances))
+    return int(artifacts["kmeans"].predict(X_scaled)[0])
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # FULL TRAINING PIPELINE
 # ─────────────────────────────────────────────────────────────────────────────
 def train_and_build_artifacts(df_raw: pd.DataFrame) -> dict[str, Any]:
@@ -466,12 +621,12 @@ def train_and_build_artifacts(df_raw: pd.DataFrame) -> dict[str, Any]:
         "persona_lookup":     persona_lookup,
         "pca_viz_df":         pca_viz_df,
         "pca_explained":      explained,
+        "_format":            "sklearn",
     }
 
     # Persist to disk (best-effort — read-only environments will skip silently)
     try:
-        with open(ARTIFACTS_PATH, "wb") as fh:
-            pickle.dump(artifacts, fh)
+        joblib.dump(artifacts, ARTIFACTS_PATH)
     except OSError:
         pass
 
@@ -484,22 +639,41 @@ def train_and_build_artifacts(df_raw: pd.DataFrame) -> dict[str, Any]:
 @st.cache_resource(show_spinner="🔧 Loading segmentation model…")
 def load_or_train_artifacts() -> dict[str, Any]:
     """
-    Attempt to load pre-saved artifacts from disk.
-    Falls back to training on 2 000 synthetic guests if no pkl is found.
-    Also handles legacy pkl layouts that only contain 'kmeans' and 'scaler'.
+    Load pre-saved artifacts from disk, inflate them into the full dict the
+    Streamlit views need, then fall back to training on 2 000 synthetic guests
+    if no valid pkl is found.
+
+    Handles two on-disk formats:
+    • **Notebook bundle** (``hotel_guest_segmentation_model.pkl``) — the minimal
+      NumPy-only bundle produced by Phase 7 of the training notebook, saved with
+      ``joblib.dump()``.  Contains ``cluster_centers``, ``scaler_mean``,
+      ``scaler_scale``, ``persona_lookup``, ``persona_details``, etc.
+      Inflated by :func:`_inflate_notebook_bundle`.
+    • **Full sklearn artifacts dict** — the legacy format saved by this app's own
+      :func:`train_and_build_artifacts` (contains ``kmeans``, ``scaler``,
+      ``df_clean``, etc.).
     """
     for pkl_path in [ARTIFACTS_PATH, "kmeans_model.pkl"]:
-        if os.path.exists(pkl_path):
-            try:
-                with open(pkl_path, "rb") as fh:
-                    saved = pickle.load(fh)
-                # Accept only full-artifacts dicts
-                if isinstance(saved, dict) and "kmeans" in saved and "df_clean" in saved:
-                    return saved
-            except Exception:
-                pass  # Corrupt file — fall through to training
+        if not os.path.exists(pkl_path):
+            continue
+        try:
+            saved = joblib.load(pkl_path)
+            if not isinstance(saved, dict):
+                continue
 
-    # No valid pkl found → train on synthetic data
+            # ── Notebook-format minimal bundle ────────────────────────────────
+            if _NOTEBOOK_BUNDLE_KEYS.issubset(saved.keys()):
+                return _inflate_notebook_bundle(saved)
+
+            # ── Full sklearn artifacts dict ───────────────────────────────────
+            if "kmeans" in saved and "df_clean" in saved:
+                saved.setdefault("_format", "sklearn")
+                return saved
+
+        except Exception:
+            pass  # Corrupt or unreadable file — fall through to training
+
+    # ── No valid pkl found → train on synthetic data ──────────────────────────
     df_raw = generate_synthetic_guest_data(n_guests=2_000, random_state=42)
     return train_and_build_artifacts(df_raw)
 
@@ -517,12 +691,14 @@ def preprocess_single_guest(
     artifacts: dict[str, Any],
 ) -> np.ndarray:
     """
-    Convert one guest's raw inputs into a scaled feature vector ready for
-    KMeans.predict().  Mirrors the notebook's OHE + StandardScaler pipeline.
+    Convert one guest's raw inputs into a scaled feature vector.
+
+    Returns a **1-D array** for the NumPy inference path (notebook bundle) or a
+    **(1, n_features) 2-D array** for the sklearn path.  Pass the result directly
+    to :func:`_predict_cluster`.
     """
     top_nats           = artifacts["top_nats"]
     model_feature_cols = artifacts["model_feature_cols"]
-    scaler             = artifacts["scaler"]
 
     nat_bucket = nationality if nationality in top_nats else "Other"
     row = pd.DataFrame([{
@@ -540,7 +716,11 @@ def preprocess_single_guest(
         if col not in row_enc.columns:
             row_enc[col] = 0
     row_enc = row_enc[model_feature_cols].astype(float)
-    return scaler.transform(row_enc)
+
+    if artifacts.get("_format") == "notebook":
+        X = row_enc.values[0]  # 1-D for NumPy nearest-centroid
+        return (X - artifacts["scaler_mean"]) / artifacts["scaler_scale"]
+    return artifacts["scaler"].transform(row_enc)  # 2-D for sklearn
 
 
 def preprocess_batch(
@@ -548,12 +728,12 @@ def preprocess_batch(
 ) -> np.ndarray:
     """
     Preprocess an arbitrary-length DataFrame of guest records for batch
-    KMeans prediction.  Fills missing values, bucktes rare nationalities, OHE,
-    aligns columns, and applies the saved scaler.
+    cluster prediction.  Fills missing values, buckets rare nationalities, OHE,
+    aligns columns, and scales — using the NumPy path for notebook bundles or
+    the sklearn scaler for the training-pipeline path.
     """
     top_nats           = artifacts["top_nats"]
     model_feature_cols = artifacts["model_feature_cols"]
-    scaler             = artifacts["scaler"]
 
     df = df_input.copy()
 
@@ -575,7 +755,11 @@ def preprocess_batch(
     for col in model_feature_cols:
         if col not in df_enc.columns:
             df_enc[col] = 0
-    return scaler.transform(df_enc[model_feature_cols].astype(float))
+    X = df_enc[model_feature_cols].astype(float).values
+
+    if artifacts.get("_format") == "notebook":
+        return (X - artifacts["scaler_mean"]) / artifacts["scaler_scale"]
+    return artifacts["scaler"].transform(X)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1095,7 +1279,7 @@ def view_single_inference(artifacts: dict[str, Any]) -> None:
             X_vec      = preprocess_single_guest(
                 age, int(lead_time), revenue, checkin, canceled, nationality, artifacts
             )
-            cluster_id = int(artifacts["kmeans"].predict(X_vec)[0])
+            cluster_id   = _predict_cluster(X_vec, artifacts)
             persona_name = persona_lookup[cluster_id]
             info         = persona_assignments[cluster_id]
             color        = info.get("color", "#7C3AED")
@@ -1258,8 +1442,15 @@ def view_batch_inference(artifacts: dict[str, Any]) -> None:
         with st.spinner(
             f"⚙️ Running segmentation pipeline on {len(df_input):,} guests…"
         ):
-            X_batch        = preprocess_batch(df_input, artifacts)
-            cluster_labels = artifacts["kmeans"].predict(X_batch)
+            X_batch = preprocess_batch(df_input, artifacts)
+            if artifacts.get("_format") == "notebook":
+                centers        = artifacts["cluster_centers"]
+                dists          = np.linalg.norm(
+                    X_batch[:, None, :] - centers[None, :, :], axis=2
+                )
+                cluster_labels = np.argmin(dists, axis=1)
+            else:
+                cluster_labels = artifacts["kmeans"].predict(X_batch)
 
         df_output = df_input.copy()
         df_output["Predicted_Cluster"]      = cluster_labels
@@ -1401,9 +1592,7 @@ def render_sidebar(artifacts: dict[str, Any]) -> str:
         )
 
         # ── Model metadata panel ──────────────────────────────────────────────
-        kmeans = artifacts["kmeans"]
         df     = artifacts["df_clean"]
-        silh   = "—"  # Silhouette not recalculated at load time to keep startup fast
 
         st.markdown(
             """<div style="font-size:0.78rem; font-weight:600; color:#94A3B8;
@@ -1412,14 +1601,29 @@ def render_sidebar(artifacts: dict[str, Any]) -> str:
                </div>""",
             unsafe_allow_html=True,
         )
-        meta_rows = [
-            ("Algorithm",     "K-Means (k-means++)"),
-            ("K (Clusters)",  str(kmeans.n_clusters)),
-            ("Training Set",  f"{len(df):,} guests"),
-            ("Feature Dim.",  str(len(artifacts["model_feature_cols"]))),
-            ("Inertia",       f"{kmeans.inertia_:,.0f}"),
-            ("Init Strategy", "k-means++  · n_init=10"),
-        ]
+
+        is_notebook = artifacts.get("_format") == "notebook"
+        meta        = artifacts.get("metadata", {})
+
+        if is_notebook:
+            meta_rows = [
+                ("Algorithm",    "K-Means (PyTorch GPU)"),
+                ("K (Clusters)", str(artifacts["cluster_centers"].shape[0])),
+                ("Training Set", f"{meta.get('n_training_guests', len(df)):,} guests"),
+                ("Feature Dim.", str(len(artifacts["model_feature_cols"]))),
+                ("Backend",      meta.get("training_backend", "PyTorch").split(" on ")[-1]),
+                ("Bundle",       "Notebook (NumPy-only)"),
+            ]
+        else:
+            kmeans = artifacts["kmeans"]
+            meta_rows = [
+                ("Algorithm",     "K-Means (k-means++)"),
+                ("K (Clusters)",  str(kmeans.n_clusters)),
+                ("Training Set",  f"{len(df):,} guests"),
+                ("Feature Dim.",  str(len(artifacts["model_feature_cols"]))),
+                ("Inertia",       f"{kmeans.inertia_:,.0f}"),
+                ("Init Strategy", "k-means++  · n_init=10"),
+            ]
         rows_html = "".join(
             f'<div style="display:flex;justify-content:space-between;'
             f'padding:0.3rem 0;border-bottom:1px solid #1E293B;font-size:0.78rem;">'
